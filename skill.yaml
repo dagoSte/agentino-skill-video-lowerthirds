@@ -1,0 +1,240 @@
+metadata:
+  name: video-lowerthirds
+  version: "1.0.0"
+  description: "Overlay timed text bands (lower-thirds, chapter markers, speaker names, call-outs) on a video with configurable position, font, colour, and semi-transparent background box. One ffmpeg pass."
+  author: Agentino
+  tags:
+    - video
+    - text
+    - overlay
+    - lower-thirds
+    - ffmpeg
+    - marketplace
+  license: MIT
+  homepage: https://github.com/agentino/agentino
+
+spec:
+  input:
+    - name: video_path
+      type: string
+      description: "Absolute path to the source video."
+      required: true
+    - name: bands
+      type: array
+      description: "Ordered list of band objects, each `{text, start_s, end_s, position?}`. `position` is one of `top-left|top-center|top-right|middle-left|middle-center|middle-right|bottom-left|bottom-center|bottom-right` (default `bottom-left`)."
+      required: true
+    - name: output_path
+      type: string
+      description: "Destination MP4. Defaults to '<video>.lowerthirds.<ext>' next to the source."
+      required: false
+      default: ""
+    - name: font_name
+      type: string
+      description: "Font family name. Must be installed and discoverable via fontconfig."
+      required: false
+      default: "Arial"
+    - name: font_size
+      type: integer
+      description: "Font size in points. 32 at 1080p is legible; 24 at 720p, 44 at 4K."
+      required: false
+      default: 32
+    - name: font_color
+      type: string
+      description: "Text fill colour. Named (`white`, `yellow`, `cyan`, `red`, `green`, `black`, `blue`) or `#RRGGBB`."
+      required: false
+      default: "white"
+    - name: box_color
+      type: string
+      description: "Background box fill colour. Same format as font_color."
+      required: false
+      default: "black"
+    - name: box_opacity
+      type: number
+      description: "Background box opacity (0.0 = transparent, 1.0 = solid)."
+      required: false
+      default: 0.7
+    - name: box_padding
+      type: integer
+      description: "Padding in pixels between text and box edges."
+      required: false
+      default: 12
+    - name: margin
+      type: integer
+      description: "Distance in pixels from the nearest edge(s) implied by the band's `position`."
+      required: false
+      default: 60
+
+  output:
+    type: object
+    description: "Render summary: output_path, input_duration_s, output_duration_s, band_count."
+
+  security:
+    sandbox_level: none
+    network_access: false
+    file_access: read-write
+
+  timeout_s: 900.0
+
+  executor:
+    type: python
+    code: |
+      import re
+      import shutil
+      import subprocess
+      import tempfile
+      from pathlib import Path
+
+      NAMED_COLOURS = {
+          "white":  "white",
+          "black":  "black",
+          "yellow": "yellow",
+          "cyan":   "cyan",
+          "red":    "red",
+          "green":  "green",
+          "blue":   "blue",
+          "gray":   "gray",
+          "grey":   "gray",
+      }
+
+      POSITIONS = {
+          # (x_expr_for_drawtext, y_expr_for_drawtext)
+          "top-left":      ("{margin}",             "{margin}"),
+          "top-center":    ("(w-text_w)/2",         "{margin}"),
+          "top-right":     ("w-text_w-{margin}",    "{margin}"),
+          "middle-left":   ("{margin}",             "(h-text_h)/2"),
+          "middle-center": ("(w-text_w)/2",         "(h-text_h)/2"),
+          "middle-right":  ("w-text_w-{margin}",    "(h-text_h)/2"),
+          "bottom-left":   ("{margin}",             "h-text_h-{margin}"),
+          "bottom-center": ("(w-text_w)/2",         "h-text_h-{margin}"),
+          "bottom-right":  ("w-text_w-{margin}",    "h-text_h-{margin}"),
+      }
+
+      def _which(cmd):
+          p = shutil.which(cmd)
+          if not p:
+              raise RuntimeError(f"'{cmd}' not found on PATH. Install ffmpeg (brew/apt).")
+          return p
+
+      def _probe_duration(path):
+          ffprobe = _which("ffprobe")
+          r = subprocess.run(
+              [ffprobe, "-v", "error", "-show_entries", "format=duration",
+               "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+              check=True, capture_output=True, text=True, timeout=30,
+          )
+          return float(r.stdout.strip())
+
+      def _resolve_colour(c):
+          s = c.strip().lower()
+          if s in NAMED_COLOURS:
+              return NAMED_COLOURS[s]
+          if s.startswith("#") and re.fullmatch(r"#[0-9a-f]{6}", s):
+              return "0x" + s[1:].upper()
+          raise ValueError(f"Unknown colour '{c}'. Use a name or '#RRGGBB'.")
+
+      def _escape_drawtext_filter_value(s):
+          # When passing text as a filter arg, ':' and '\\' and single quotes need escaping.
+          return s.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\\\'")
+
+      video_path = Path(str(input.get("video_path") or "")).expanduser().resolve()
+      if not video_path.is_file():
+          raise FileNotFoundError(f"video_path not found: {video_path}")
+
+      bands_raw = input.get("bands") or []
+      if not isinstance(bands_raw, list) or not bands_raw:
+          raise ValueError("'bands' must be a non-empty list of {text, start_s, end_s} objects.")
+
+      requested_out = (input.get("output_path") or "").strip()
+      if requested_out:
+          output_path = Path(requested_out).expanduser().resolve()
+          output_path.parent.mkdir(parents=True, exist_ok=True)
+      else:
+          stem = video_path.stem
+          ext = video_path.suffix or ".mp4"
+          output_path = video_path.with_name(f"{stem}.lowerthirds{ext}")
+
+      font_name = (input.get("font_name") or "Arial").strip()
+      font_size = int(input.get("font_size") or 32)
+      font_colour = _resolve_colour(input.get("font_color") or "white")
+      box_colour = _resolve_colour(input.get("box_color") or "black")
+      box_opacity = max(0.0, min(1.0, float(input.get("box_opacity") or 0.7)))
+      box_padding = max(0, int(input.get("box_padding") or 12))
+      margin = max(0, int(input.get("margin") or 60))
+
+      in_duration = _probe_duration(video_path)
+
+      # Validate + build per-band drawtext filters.
+      drawtext_parts = []
+      tmp = Path(tempfile.mkdtemp(prefix="video-lowerthirds-"))
+      for i, b in enumerate(bands_raw):
+          if not isinstance(b, dict):
+              raise ValueError(f"bands[{i}] is not an object: {b!r}")
+          text = str(b.get("text") or "").strip()
+          if not text:
+              raise ValueError(f"bands[{i}] has empty text.")
+          start = float(b.get("start_s") or 0.0)
+          end = float(b.get("end_s") or 0.0)
+          if start < 0 or start >= in_duration:
+              raise ValueError(f"bands[{i}] start_s={start} out of [0, {in_duration:.3f}).")
+          if end <= start:
+              raise ValueError(f"bands[{i}] end_s={end} must be greater than start_s={start}.")
+          if end > in_duration + 0.1:
+              end = in_duration
+          position = (b.get("position") or "bottom-left").strip().lower()
+          if position not in POSITIONS:
+              raise ValueError(
+                  f"bands[{i}] position='{position}' must be one of {sorted(POSITIONS)}."
+              )
+          x_tmpl, y_tmpl = POSITIONS[position]
+          x_expr = x_tmpl.format(margin=margin)
+          y_expr = y_tmpl.format(margin=margin)
+
+          # Use textfile= to avoid escaping text content; escape only the path.
+          text_file = tmp / f"band_{i:02d}.txt"
+          text_file.write_text(text, encoding="utf-8")
+          text_path_escaped = _escape_drawtext_filter_value(str(text_file))
+
+          drawtext_parts.append(
+              f"drawtext=fontfile=:font={font_name}:textfile='{text_path_escaped}':"
+              f"fontcolor={font_colour}:fontsize={font_size}:"
+              f"box=1:boxcolor={box_colour}@{box_opacity}:boxborderw={box_padding}:"
+              f"x={x_expr}:y={y_expr}:"
+              f"enable='between(t,{start},{end})'"
+          )
+
+      vf = ",".join(drawtext_parts)
+
+      ffmpeg = _which("ffmpeg")
+      cmd = [
+          ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+          "-i", str(video_path),
+          "-vf", vf,
+          "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+          "-pix_fmt", "yuv420p",
+          "-c:a", "copy",
+          "-movflags", "+faststart",
+          str(output_path),
+      ]
+      subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=1200)
+
+      # Cleanup text files.
+      for f in tmp.glob("band_*.txt"):
+          try:
+              f.unlink()
+          except OSError:
+              pass
+      try:
+          tmp.rmdir()
+      except OSError:
+          pass
+
+      out_duration = _probe_duration(output_path)
+
+      result = {
+          "output_path": str(output_path),
+          "input_duration_s": round(in_duration, 3),
+          "output_duration_s": round(out_duration, 3),
+          "band_count": len(bands_raw),
+          "font_name": font_name,
+          "font_size": font_size,
+      }
